@@ -37,4 +37,11 @@ export function registerWatchlistTools(server) {
     try { return jsonResult(await core.remove({ symbols })); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
+
+  server.tool('watchlist_pin_top', 'Ensure symbols exist in the active TradingView watchlist and pin them to the top', {
+    symbols: z.array(z.string()).describe('Symbols to pin to the top in order (e.g., ["TSLA", "TSLL", "TSLZ"])'),
+  }, async ({ symbols }) => {
+    try { return jsonResult(await core.pinTop({ symbols })); }
+    catch (err) { return jsonResult({ success: false, error: err.message }, true); }
+  });
 }

@@ -236,3 +236,126 @@ export async function remove({ symbols }) {
     list_id: listInfo.id, list_name: listInfo.name, api: 'rest',
   };
 }
+
+/**
+ * Ensures requested symbols exist in the active TradingView watchlist and
+ * pins them to the very top of the list (preserving all other symbols & section headers).
+ */
+export async function pinTop({ symbols }) {
+  if (!Array.isArray(symbols) || symbols.length === 0) {
+    throw new Error('symbols must be a non-empty array');
+  }
+
+  await ensureWatchlistOpen();
+  let listInfo = await getActiveListInfo();
+  if (!listInfo) throw new Error('Cannot read active watchlist metadata (React fiber probe failed)');
+
+  const bareOf = (s) => String(s || '').split(':').pop().trim().toUpperCase();
+  const findInList = (list, sym) => {
+    if (sym.includes(':')) {
+      return list.find((s) => s.toUpperCase() === sym.toUpperCase()) || null;
+    }
+    const target = bareOf(sym);
+    return list.find((s) => !s.startsWith('###') && bareOf(s) === target) || null;
+  };
+
+  // 1. Add any missing symbols first so TradingView resolves canonical EXCHANGE:SYMBOL
+  const added = [];
+  for (const sym of symbols) {
+    if (!findInList(listInfo.symbols, sym)) {
+      const r = await add({ symbol: sym });
+      if (r?.success && r.added_as) added.push(r.added_as);
+    }
+  }
+
+  if (added.length > 0) {
+    await new Promise((r) => setTimeout(r, 400));
+    listInfo = await getActiveListInfo();
+    if (!listInfo) throw new Error('Failed to re-read watchlist metadata after adding symbols');
+  }
+
+  // 2. Build reordered list: pinned symbols first, then all remaining entries in original order
+  const pinnedFull = [];
+  const pinnedSet = new Set();
+  for (const sym of symbols) {
+    const match = findInList(listInfo.symbols, sym);
+    if (match && !pinnedSet.has(match)) {
+      pinnedFull.push(match);
+      pinnedSet.add(match);
+    }
+  }
+  const rest = listInfo.symbols.filter((s) => !pinnedSet.has(s));
+  const newOrder = [...pinnedFull, ...rest];
+
+  // Check if top N already contains all pinned symbols (even if already ordered)
+  const topExisting = listInfo.symbols.filter((s) => !s.startsWith('###')).slice(0, pinnedFull.length);
+  const alreadyTop =
+    added.length === 0 &&
+    pinnedFull.length > 0 &&
+    topExisting.length === pinnedFull.length &&
+    pinnedFull.every((s) => topExisting.includes(s));
+
+  if (alreadyTop) {
+    return {
+      success: true,
+      changed: false,
+      already_pinned: true,
+      added,
+      pinned: pinnedFull,
+      list_id: listInfo.id,
+      list_name: listInfo.name,
+    };
+  }
+
+  // 3. Persist new order via TradingView symbols_list replace REST endpoint
+  const resp = await evaluateAsync(`
+    fetch('https://www.tradingview.com/api/v1/symbols_list/custom/' + ${JSON.stringify(listInfo.id)} + '/replace/', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+      body: JSON.stringify(${JSON.stringify(newOrder)}),
+    })
+      .then(function(r) { return r.text().then(function(t) { return { status: r.status, ok: r.ok, body: t.substring(0, 300) }; }); })
+      .catch(function(e) { return { status: 0, ok: false, body: String(e) }; })
+  `);
+
+  if (!resp?.ok) {
+    throw new Error(`Watchlist replace REST call failed (HTTP ${resp?.status}): ${resp?.body}`);
+  }
+
+  // 4. Remount watchlist widget so TradingView Desktop immediately displays the new order
+  await evaluate(`(function() { var btn = ${WL_BUTTON_JS}; if (btn) btn.click(); })()`);
+  await new Promise((r) => setTimeout(r, 400));
+  await evaluate(`(function() { var btn = ${WL_BUTTON_JS}; if (btn) btn.click(); })()`);
+
+  let topDom = [];
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 450));
+    topDom = (await evaluate(`
+      (function() {
+        var rows = document.querySelectorAll('[class*="layout__area--right"] [data-symbol-full]');
+        var out = [];
+        for (var i = 0; i < Math.min(rows.length, ${pinnedFull.length}); i++) {
+          out.push(rows[i].getAttribute('data-symbol-full'));
+        }
+        return out;
+      })()
+    `)) || [];
+    if (topDom.length === pinnedFull.length && pinnedFull.every((s) => topDom.includes(s))) {
+      break;
+    }
+  }
+
+  return {
+    success: true,
+    changed: true,
+    verified: topDom.length === pinnedFull.length && pinnedFull.every((s) => topDom.includes(s)),
+    added,
+    pinned: pinnedFull,
+    top_dom: topDom,
+    list_id: listInfo.id,
+    list_name: listInfo.name,
+    api: 'rest',
+  };
+}

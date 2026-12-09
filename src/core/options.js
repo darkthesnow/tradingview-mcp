@@ -19,6 +19,7 @@ const DEFAULT_MAX_EXPIRATIONS = 4;
 const MAX_AROUND_ATM = 50;
 
 const OPTIONS_PAGE_RE = /tradingview\.com\/symbols\/([^/]+)\/options-chain/i;
+const OPTIONS_BUILDER_RE = /tradingview\.com\/options\/(?:chain|strategy-builder)\/?/i;
 
 // Chain-model field → output key. Percent fields stay in percent units (iv: 104.27 = 104.27%).
 const MODEL_FIELDS = {
@@ -130,11 +131,31 @@ export function parseCell(text) {
   return s.split(/[×\s]+/).map(parseNumber);
 }
 
-/** "NASDAQ-TSLA" for a page at tradingview.com/symbols/NASDAQ-TSLA/options-chain/, else null. */
+/**
+ * "NASDAQ-TSLA" for either:
+ *   - tradingview.com/symbols/NASDAQ-TSLA/options-chain/
+ *   - tradingview.com/options/chain/?symbol=NASDAQ%3ATSLA
+ * else null.
+ */
 export function optionsPageSymbol(target) {
-  const m = OPTIONS_PAGE_RE.exec(target?.url || '');
-  if (!m) return null;
-  try { return decodeURIComponent(m[1]).toUpperCase(); } catch { return null; }
+  const url = target?.url || '';
+  const m = OPTIONS_PAGE_RE.exec(url);
+  if (m) {
+    try { return decodeURIComponent(m[1]).toUpperCase(); } catch { return null; }
+  }
+  if (OPTIONS_BUILDER_RE.test(url)) {
+    try {
+      const u = new URL(url);
+      const sym = u.searchParams.get('symbol');
+      if (sym) return normalizeSymbol(sym);
+      // Fallback: extract symbol from title like "Options Strategy Builder — NASDAQ:TSLA — TradingView"
+      const tm = /([A-Z0-9_]+:[A-Z0-9._-]+)/i.exec(target?.title || '');
+      if (tm) return normalizeSymbol(tm[1]);
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 function normalizeSymbol(symbol) {
